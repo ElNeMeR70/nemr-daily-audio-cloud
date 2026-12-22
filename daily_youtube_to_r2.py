@@ -172,12 +172,17 @@ def fetch_latest_videos(sheikh_key: str, limit: int = 10):
 
 def download_and_convert_m4a(video_url: str, work_dir: str):
     """Downloads audio from YouTube with yt-dlp and converts cleanly to AAC 64k Mono M4A (+faststart)."""
+    cookie_args = []
+    cookie_file = os.environ.get('YT_COOKIES_FILE', '').strip()
+    if cookie_file and os.path.isfile(cookie_file) and os.path.getsize(cookie_file) > 50:
+        cookie_args = ['--cookies', cookie_file]
+
     # 1. Get metadata first
     meta_cmd = [
         'yt-dlp',
         '--no-playlist',
         '--dump-single-json',
-        '--extractor-args', 'youtube:player_client=android,web',
+        *cookie_args,
         video_url,
     ]
     mp = subprocess.run(meta_cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore')
@@ -198,7 +203,7 @@ def download_and_convert_m4a(video_url: str, work_dir: str):
         'yt-dlp',
         '--no-playlist',
         '-f', 'bestaudio[ext=m4a]/bestaudio/best',
-        '--extractor-args', 'youtube:player_client=android,web',
+        *cookie_args,
         '-o', raw_tpl,
         video_url,
     ]
