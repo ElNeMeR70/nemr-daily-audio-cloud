@@ -1,0 +1,57 @@
+name: Daily YouTube to M4A Cloud Sync (Walid & Amgad)
+
+on:
+  schedule:
+    # Runs automatically every day at 04:00 UTC (06:00 AM Cairo Time) — Zero PC needed!
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target Sheikh (both, walid, or amgad)'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - walid
+          - amgad
+      youtube_url:
+        description: 'Optional: Paste a specific YouTube URL (requires target=walid or amgad)'
+        required: false
+        default: ''
+      max_new:
+        description: 'Max new sermons to fetch per sheikh'
+        required: false
+        default: '1'
+
+jobs:
+  sync-audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ffmpeg, yt-dlp & boto3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q --upgrade yt-dlp boto3
+
+      - name: Run Daily YouTube-to-M4A Cloudflare R2 Sync
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
+        run: |
+          TARGET="${{ github.event.inputs.target || 'both' }}"
+          YT_URL="${{ github.event.inputs.youtube_url || '' }}"
+          MAX_NEW="${{ github.event.inputs.max_new || '1' }}"
+          python3 daily_youtube_to_r2.py --target "$TARGET" --url "$YT_URL" --max-new "$MAX_NEW"
