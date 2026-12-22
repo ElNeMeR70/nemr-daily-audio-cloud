@@ -1,0 +1,4 @@
+.sqo/
+__pycache__/
+*.pyc
+
