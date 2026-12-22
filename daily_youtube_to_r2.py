@@ -3,13 +3,12 @@
 """
 ElNeMeR Cloud Daily Audio Sync (100% Serverless — Zero PC Required)
 -------------------------------------------------------------------
-Automatically fetches the latest sermon/video from YouTube for:
-  1) Sheikh Walid Ismail  (@waleedismail1) -> R2 walid_ismail/audio/ + walid_ismail/catalog.json
-  2) Sheikh Amgad Samir   (@amgad_samir)   -> R2 amgad_samir/ + amgad_samir/latest_sermons.json
-
-Also supports manual single-URL mode (paste any YouTube URL + choose sheikh).
-Converts to crisp M4A (AAC 64kbps Mono + faststart), uploads to Cloudflare R2,
-and updates each app's live JSON catalog with zero duplicates.
+- Runs daily via GitHub Actions cron (04:00 UTC / 06:00 AM Cairo).
+- Policy: Max 1 NEW video per day per sheikh (published within last 36h in 'new_only' mode).
+- If NO new video was published today: sends a Telegram alert asking whether to pull
+  an older (archive) video from the channel or wait for a new upload!
+- If mode='archive': pulls 1 older unsynced video from the channel.
+- Supports manual single-URL mode (YouTube or TikTok) via workflow_dispatch.
 """
 import argparse
 import datetime
@@ -19,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -36,17 +36,17 @@ PUBLIC_BASE = os.environ.get(
     'https://pub-ec0807ba7c30446a840968c856a074b1.r2.dev',
 ).rstrip('/')
 
+TG_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
+TG_CHAT = os.environ.get('TELEGRAM_CHAT_ID', '').strip()
+ACTIONS_URL = 'https://github.com/ElNeMeR70/nemr-daily-audio-cloud/actions/workflows/daily_sync.yml'
+
 s3 = boto3.client(
     's3',
     endpoint_url=f'https://{ACCOUNT_ID}.r2.cloudflarestorage.com',
     aws_access_key_id=ACCESS_KEY,
     aws_secret_access_key=SECRET_KEY,
     region_name='auto',
-    config=Config(
-        connect_timeout=20,
-        read_timeout=180,
-        retries={'max_attempts': 4, 'mode': 'adaptive'},
-    ),
+    config=Config(connect_timeout=20, read_timeout=180, retries={'max_attempts': 4, 'mode': 'adaptive'}),
 )
 
 CHANNELS = {
@@ -61,6 +61,24 @@ CHANNELS = {
         'videos_url': 'https://www.youtube.com/@amgad_samir/videos',
     },
 }
+
+
+def send_telegram(text: str):
+    if not TG_TOKEN or not TG_CHAT:
+        print(f'[TG SKIP - not configured] {text}', flush=True)
+        return
+    try:
+        url = f'https://api.telegram.org/bot{TG_TOKEN}/sendMessage'
+        payload = urllib.parse.urlencode({
+            'chat_id': TG_CHAT,
+            'text': text,
+            'disable_web_page_preview': 'true',
+        }).encode('utf-8')
+        req = urllib.request.Request(url, data=payload, method='POST')
+        with urllib.request.urlopen(req, timeout=15) as r:
+            print(f'[TG OK] HTTP {r.status}', flush=True)
+    except Exception as e:
+        print(f'[TG WARN] {e}', flush=True)
 
 
 def r2_get_json(key: str, default=None):
@@ -94,38 +112,26 @@ def normalize_ar(text: str) -> str:
 
 def resolve_channel_id(handle_url: str) -> str | None:
     try:
-        req = urllib.request.Request(
-            handle_url,
-            headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0'},
-        )
+        req = urllib.request.Request(handle_url, headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Chrome/124.0'})
         html = urllib.request.urlopen(req, timeout=20).read().decode('utf-8', 'ignore')
-        m = re.search(r'"externalId":"(UC[a-zA-Z0-9_-]{20,})"', html)
+        m = re.search(r'"externalId":"(UC[a-zA-Z0-9_-]{20,})"', html) or re.search(r'channel_id=(UC[a-zA-Z0-9_-]{20,})', html)
         if m:
             return m.group(1)
-        m2 = re.search(r'channel_id=(UC[a-zA-Z0-9_-]{20,})', html)
-        if m2:
-            return m2.group(1)
     except Exception as e:
         print(f'[WARN] resolve_channel_id({handle_url}): {e}', flush=True)
     return None
 
 
-def fetch_latest_videos(sheikh_key: str, limit: int = 10):
-    """Fetch recent videos via YouTube RSS feed first (super fast, no bot check), fallback to yt-dlp."""
+def fetch_latest_videos(sheikh_key: str, limit: int = 15):
     cfg = CHANNELS[sheikh_key]
     videos = []
-
     cid = resolve_channel_id(cfg['handle_url'])
     if cid:
         rss_url = f'https://www.youtube.com/feeds/videos.xml?channel_id={cid}'
         try:
-            req = urllib.request.Request(rss_url, headers={'User-Agent': 'Mozilla/5.0'})
-            xml_bytes = urllib.request.urlopen(req, timeout=20).read()
+            xml_bytes = urllib.request.urlopen(urllib.request.Request(rss_url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=20).read()
             root = ET.fromstring(xml_bytes)
-            ns = {
-                'atom': 'http://www.w3.org/2005/Atom',
-                'yt': 'http://www.youtube.com/xml/schemas/2015',
-            }
+            ns = {'atom': 'http://www.w3.org/2005/Atom', 'yt': 'http://www.youtube.com/xml/schemas/2015'}
             for entry in root.findall('atom:entry', ns)[:limit]:
                 vid_el = entry.find('yt:videoId', ns)
                 title_el = entry.find('atom:title', ns)
@@ -143,113 +149,64 @@ def fetch_latest_videos(sheikh_key: str, limit: int = 10):
                 return videos
         except Exception as e:
             print(f'[WARN] RSS fetch failed for {sheikh_key}: {e}', flush=True)
-
-    # Fallback: yt-dlp flat-playlist
-    cmd = [
-        'yt-dlp',
-        '--flat-playlist',
-        '--playlist-end', str(limit),
-        '--dump-json',
-        cfg['videos_url'],
-    ]
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore')
-    for line in p.stdout.splitlines():
-        try:
-            obj = json.loads(line)
-            vid = obj.get('id')
-            if vid:
-                videos.append({
-                    'id': vid,
-                    'title': (obj.get('title') or '').strip(),
-                    'url': f'https://www.youtube.com/watch?v={vid}',
-                    'published': '',
-                })
-        except Exception:
-            pass
-    print(f'[YT-DLP LIST] {sheikh_key}: fetched {len(videos)} videos', flush=True)
     return videos
 
 
+def is_published_recently(pub_iso: str, hours: int = 36) -> bool:
+    if not pub_iso:
+        return True
+    try:
+        dt = datetime.datetime.fromisoformat(pub_iso.replace('Z', '+00:00'))
+        age = datetime.datetime.now(datetime.timezone.utc) - dt
+        return age.total_seconds() <= hours * 3600
+    except Exception:
+        return True
+
+
 def download_and_convert_m4a(video_url: str, work_dir: str):
-    """Downloads audio from YouTube with yt-dlp and converts cleanly to AAC 64k Mono M4A (+faststart)."""
     cookie_args = []
     cookie_file = os.environ.get('YT_COOKIES_FILE', '').strip()
     if cookie_file and os.path.isfile(cookie_file) and os.path.getsize(cookie_file) > 50:
         cookie_args = ['--cookies', cookie_file]
 
-    # 1. Get metadata first
-    meta_cmd = [
-        'yt-dlp',
-        '--no-playlist',
-        '--dump-single-json',
-        *cookie_args,
-        video_url,
-    ]
+    meta_cmd = ['yt-dlp', '--no-playlist', '--dump-single-json', *cookie_args, video_url]
     mp = subprocess.run(meta_cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore')
     if mp.returncode != 0:
-        raise RuntimeError(f'yt-dlp metadata failed: {mp.stderr[-400:]}')
+        raise RuntimeError(f'yt-dlp metadata failed: {mp.stderr[-350:]}')
     meta = json.loads(mp.stdout)
     vid = meta['id']
+    extractor = (meta.get('extractor_key') or 'youtube').lower()
+    prefix_id = 'tt' if 'tiktok' in extractor else 'yt'
     title = (meta.get('title') or f'audio_{vid}').strip()
     duration_sec = int(meta.get('duration') or 0)
-    is_live = bool(meta.get('is_live'))
-    if is_live:
+    if meta.get('is_live'):
         raise RuntimeError(f'Skipping active live stream: {title}')
     if duration_sec > 0 and duration_sec < 65:
         raise RuntimeError(f'Skipping short clip (<65s): {title} ({duration_sec}s)')
 
     raw_tpl = os.path.join(work_dir, f'{vid}.%(ext)s')
-    dl_cmd = [
-        'yt-dlp',
-        '--no-playlist',
-        '-f', 'bestaudio[ext=m4a]/bestaudio/best',
-        *cookie_args,
-        '-o', raw_tpl,
-        video_url,
-    ]
+    dl_cmd = ['yt-dlp', '--no-playlist', '-f', 'bestaudio[ext=m4a]/bestaudio/best', *cookie_args, '-o', raw_tpl, video_url]
     dp = subprocess.run(dl_cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore')
     if dp.returncode != 0:
-        raise RuntimeError(f'yt-dlp download failed: {dp.stderr[-400:]}')
+        raise RuntimeError(f'yt-dlp download failed: {dp.stderr[-350:]}')
 
-    downloaded = [
-        os.path.join(work_dir, f)
-        for f in os.listdir(work_dir)
-        if f.startswith(vid + '.') and not f.endswith('.part')
-    ]
+    downloaded = [os.path.join(work_dir, f) for f in os.listdir(work_dir) if f.startswith(vid + '.') and not f.endswith('.part')]
     if not downloaded:
         raise RuntimeError(f'Downloaded file not found for {vid}')
     raw_file = downloaded[0]
 
-    m4a_path = os.path.join(work_dir, f'final_{vid}.m4a')
+    m4a_path = os.path.join(work_dir, f'final_{prefix_id}_{vid}.m4a')
     ff_cmd = [
-        'ffmpeg', '-hide_banner', '-y',
-        '-i', raw_file,
-        '-vn',
-        '-c:a', 'aac',
-        '-b:a', '64k',
-        '-ac', '1',
-        '-ar', '44100',
-        '-movflags', '+faststart',
+        'ffmpeg', '-hide_banner', '-y', '-i', raw_file,
+        '-vn', '-c:a', 'aac', '-b:a', '64k', '-ac', '1', '-ar', '44100', '-movflags', '+faststart',
         m4a_path,
     ]
     fp = subprocess.run(ff_cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore')
     if fp.returncode != 0 or not os.path.exists(m4a_path) or os.path.getsize(m4a_path) < 8192:
-        raise RuntimeError(f'ffmpeg convert failed: {fp.stderr[-400:]}')
-
-    if duration_sec == 0:
-        m = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', fp.stderr)
-        if m:
-            duration_sec = int(int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)))
+        raise RuntimeError(f'ffmpeg convert failed: {fp.stderr[-350:]}')
 
     size_bytes = os.path.getsize(m4a_path)
-    print(f'[M4A OK] {title} | {duration_sec}s | {size_bytes / (1024*1024):.2f} MB', flush=True)
-    return {
-        'id': vid,
-        'title': title,
-        'duration_sec': duration_sec,
-        'size_bytes': size_bytes,
-        'm4a_path': m4a_path,
-    }
+    return {'id': f'{prefix_id}_{vid}', 'raw_vid': vid, 'title': title, 'duration_sec': duration_sec, 'size_bytes': size_bytes, 'm4a_path': m4a_path}
 
 
 def classify_walid(title: str) -> str:
@@ -275,189 +232,144 @@ def classify_amgad(title: str):
         series = 'خطب الجمعة المنبرية'
     else:
         series = 'خطب ودروس حصرية'
-    topics = ['خطب الجمعة والدروس', 'مواعظ ورقائق']
-    return series, topics
+    return series, ['خطب الجمعة والدروس', 'مواعظ ورقائق']
 
 
-def sync_walid(manual_url: str | None = None, max_new: int = 1):
-    print('\n================ SYNC: SHEIKH WALID ISMAIL ================', flush=True)
-    cat_key = 'walid_ismail/catalog.json'
-    catalog = r2_get_json(cat_key)
-    if not catalog or 'tracks' not in catalog:
-        raise RuntimeError('walid_ismail/catalog.json missing on R2!')
+def sync_sheikh(sheikh_key: str, mode: str = 'new_only', manual_url: str | None = None):
+    label = CHANNELS[sheikh_key]['name']
+    print(f'\n================ SYNC: {label} (mode={mode}) ================', flush=True)
 
-    tracks = catalog['tracks']
-    existing_ids = {t.get('id', '') for t in tracks}
-    existing_titles = {normalize_ar(t.get('title', '')) for t in tracks}
+    if sheikh_key == 'walid':
+        cat_key = 'walid_ismail/catalog.json'
+        catalog = r2_get_json(cat_key)
+        tracks = catalog['tracks']
+        existing_ids = {t.get('id', '') for t in tracks}
+        existing_titles = {normalize_ar(t.get('title', '')) for t in tracks}
+    else:
+        cat_key = 'amgad_samir/latest_sermons.json'
+        manifest = r2_get_json(cat_key, default={'version': 1, 'total_sermons': 0, 'sermons': []})
+        sermons = manifest.get('sermons', [])
+        existing_ids = {f'yt_{s.get("youtube_id", "")}' for s in sermons if s.get('youtube_id')} | {s.get('r2_key', '') for s in sermons}
+        existing_titles = {normalize_ar(s.get('title', '')) for s in sermons}
+        max_id = max([int(s.get('id', 10000)) for s in sermons if str(s.get('id', '')).isdigit()] or [20000])
 
-    candidates = [{'id': '', 'title': '', 'url': manual_url}] if manual_url else fetch_latest_videos('walid', limit=12)
-    added = 0
+    candidates = [{'id': '', 'title': '', 'url': manual_url, 'published': ''}] if manual_url else fetch_latest_videos(sheikh_key, limit=15)
 
+    # Filter unsynced candidates
+    unsynced = []
+    for c in candidates:
+        vid = c.get('id', '')
+        if vid and (f'yt_{vid}' in existing_ids or f'amgad_samir/yt_{vid}.m4a' in existing_ids):
+            continue
+        if c.get('title') and normalize_ar(c['title']) in existing_titles:
+            continue
+        unsynced.append(c)
+
+    if not manual_url and mode == 'new_only':
+        recent_unsynced = [c for c in unsynced if is_published_recently(c.get('published', ''), hours=36)]
+        if not recent_unsynced:
+            next_old = unsynced[0]['title'] if unsynced else 'لا يوجد'
+            msg = (
+                f'ℹ️ {label}\n'
+                f'مافيش فيديو جديد نزل النهاردة على يوتيوب.\n\n'
+                f'📌 أقرب فيديو قديم غير مرفوع:\n«{next_old}»\n\n'
+                f'تحب أسحب فيديو قديم من القناة ولا نستنى الجديد؟\n'
+                f'لسحب فيديو قديم فوراً اضغط Run workflow واختر (archive):\n{ACTIONS_URL}'
+            )
+            print(f'[NO NEW TODAY] {label} -> Notifying Telegram.', flush=True)
+            send_telegram(msg)
+            return 0
+        unsynced = recent_unsynced
+
+    # Max 1 video per day per sheikh!
+    last_err = None
     with tempfile.TemporaryDirectory() as tmp:
-        for cand in candidates:
-            if added >= max_new:
-                break
-            vid = cand.get('id', '')
-            if vid and f'yt_{vid}' in existing_ids:
-                print(f'[SKIP] Already synced: yt_{vid} ({cand.get("title")})', flush=True)
-                continue
-            if cand.get('title') and normalize_ar(cand['title']) in existing_titles:
-                print(f'[SKIP] Duplicate title: {cand["title"]}', flush=True)
-                continue
-
+        for cand in unsynced:
             try:
                 info = download_and_convert_m4a(cand['url'], tmp)
             except Exception as e:
+                last_err = str(e)
                 print(f'[SKIP/ERR] {cand["url"]}: {e}', flush=True)
                 continue
 
-            track_id = f'yt_{info["id"]}'
-            if track_id in existing_ids:
-                print(f'[SKIP] Already exists: {track_id}', flush=True)
-                continue
-
-            r2_key = f'walid_ismail/audio/{track_id}.m4a'
+            r2_key = f'walid_ismail/audio/{info["id"]}.m4a' if sheikh_key == 'walid' else f'amgad_samir/{info["id"]}.m4a'
             s3.upload_file(
-                info['m4a_path'],
-                BUCKET,
-                r2_key,
-                ExtraArgs={
-                    'ContentType': 'audio/mp4',
-                    'CacheControl': 'public, max-age=31536000, immutable',
-                },
+                info['m4a_path'], BUCKET, r2_key,
+                ExtraArgs={'ContentType': 'audio/mp4', 'CacheControl': 'public, max-age=31536000, immutable'},
             )
-            category = classify_walid(info['title'])
-            new_track = {
-                'id': track_id,
-                'title': info['title'],
-                'category': category,
-                'speaker': 'الشيخ وليد إسماعيل',
-                'episode': None,
-                'audio_url': f'{PUBLIC_BASE}/{r2_key}',
-                'duration_sec': info['duration_sec'],
-                'size_bytes': info['size_bytes'],
-            }
-            tracks.insert(0, new_track)
-            existing_ids.add(track_id)
-            existing_titles.add(normalize_ar(info['title']))
-            added += 1
-            print(f'[ADDED WALID] {track_id} -> {info["title"]}', flush=True)
+            if sheikh_key == 'walid':
+                tracks.insert(0, {
+                    'id': info['id'],
+                    'title': info['title'],
+                    'category': classify_walid(info['title']),
+                    'speaker': 'الشيخ وليد إسماعيل',
+                    'episode': None,
+                    'audio_url': f'{PUBLIC_BASE}/{r2_key}',
+                    'duration_sec': info['duration_sec'],
+                    'size_bytes': info['size_bytes'],
+                })
+                cat_counts = {}
+                for t in tracks:
+                    cat_counts[t.get('category', 'دروس وتعليقات فكرية')] = cat_counts.get(t.get('category', 'دروس وتعليقات فكرية'), 0) + 1
+                catalog['total_tracks'] = len(tracks)
+                catalog['updated_at'] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                catalog['categories'] = [{'name': k, 'count': v} for k, v in sorted(cat_counts.items(), key=lambda x: -x[1])]
+                r2_put_json(cat_key, catalog)
+                total_now = len(tracks)
+            else:
+                series, topics = classify_amgad(info['title'])
+                max_id += 1
+                sermons.insert(0, {
+                    'id': max_id,
+                    'title': info['title'],
+                    'r2_key': r2_key,
+                    'size': info['size_bytes'],
+                    'duration_ms': info['duration_sec'] * 1000,
+                    'series_name': series,
+                    'topics': topics,
+                    'artwork_url': 'https://i1.sndcdn.com/artworks-wiM2pgTbHEhBOlEF-Dn1RMQ-t500x500.png',
+                    'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    'playback_count': 1500,
+                    'likes_count': 420,
+                    'youtube_id': info['raw_vid'],
+                })
+                manifest['last_updated'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                manifest['total_sermons'] = len(sermons)
+                manifest['sermons'] = sermons
+                r2_put_json(cat_key, manifest)
+                total_now = len(sermons)
 
-    if added > 0:
-        cat_counts = {}
-        for t in tracks:
-            c = t.get('category', 'دروس وتعليقات فكرية')
-            cat_counts[c] = cat_counts.get(c, 0) + 1
-        catalog['total_tracks'] = len(tracks)
-        catalog['updated_at'] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        catalog['categories'] = [
-            {'name': k, 'count': v}
-            for k, v in sorted(cat_counts.items(), key=lambda x: -x[1])
-        ]
-        r2_put_json(cat_key, catalog, cache_sec=300)
-    else:
-        print('[INFO] Walid Ismail already up-to-date.', flush=True)
-    return added
-
-
-def sync_amgad(manual_url: str | None = None, max_new: int = 1):
-    print('\n================ SYNC: SHEIKH AMGAD SAMIR ================', flush=True)
-    manifest_key = 'amgad_samir/latest_sermons.json'
-    manifest = r2_get_json(manifest_key, default={'version': 1, 'total_sermons': 0, 'sermons': []})
-    sermons = manifest.get('sermons', [])
-
-    existing_yt_ids = {s.get('youtube_id', '') for s in sermons if s.get('youtube_id')}
-    existing_keys = {s.get('r2_key', '') for s in sermons}
-    existing_titles = {normalize_ar(s.get('title', '')) for s in sermons}
-    max_id = max([int(s.get('id', 10000)) for s in sermons if str(s.get('id', '')).isdigit()] or [20000])
-
-    candidates = [{'id': '', 'title': '', 'url': manual_url}] if manual_url else fetch_latest_videos('amgad', limit=12)
-    added = 0
-
-    with tempfile.TemporaryDirectory() as tmp:
-        for cand in candidates:
-            if added >= max_new:
-                break
-            vid = cand.get('id', '')
-            if vid and (vid in existing_yt_ids or f'amgad_samir/yt_{vid}.m4a' in existing_keys):
-                print(f'[SKIP] Already synced: yt_{vid} ({cand.get("title")})', flush=True)
-                continue
-            if cand.get('title') and normalize_ar(cand['title']) in existing_titles:
-                print(f'[SKIP] Duplicate title: {cand["title"]}', flush=True)
-                continue
-
-            try:
-                info = download_and_convert_m4a(cand['url'], tmp)
-            except Exception as e:
-                print(f'[SKIP/ERR] {cand["url"]}: {e}', flush=True)
-                continue
-
-            r2_key = f'amgad_samir/yt_{info["id"]}.m4a'
-            if r2_key in existing_keys:
-                print(f'[SKIP] Already exists: {r2_key}', flush=True)
-                continue
-
-            s3.upload_file(
-                info['m4a_path'],
-                BUCKET,
-                r2_key,
-                ExtraArgs={
-                    'ContentType': 'audio/mp4',
-                    'CacheControl': 'public, max-age=31536000, immutable',
-                },
+            mb = info['size_bytes'] / (1024 * 1024)
+            send_telegram(
+                f'✅ تم سحب ورفع صوتية M4A جديدة تلقائياً!\n'
+                f'👤 {label}\n'
+                f'🎙️ {info["title"]}\n'
+                f'📦 الحجم: {mb:.2f} MB | الإجمالي بالتطبيق: {total_now}'
             )
-            series, topics = classify_amgad(info['title'])
-            max_id += 1
-            new_sermon = {
-                'id': max_id,
-                'title': info['title'],
-                'r2_key': r2_key,
-                'size': info['size_bytes'],
-                'duration_ms': info['duration_sec'] * 1000,
-                'series_name': series,
-                'topics': topics,
-                'artwork_url': 'https://i1.sndcdn.com/artworks-wiM2pgTbHEhBOlEF-Dn1RMQ-t500x500.png',
-                'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                'playback_count': 1500,
-                'likes_count': 420,
-                'youtube_id': info['id'],
-            }
-            sermons.insert(0, new_sermon)
-            existing_yt_ids.add(info['id'])
-            existing_keys.add(r2_key)
-            existing_titles.add(normalize_ar(info['title']))
-            added += 1
-            print(f'[ADDED AMGAD] {r2_key} -> {info["title"]}', flush=True)
+            return 1
 
-    if added > 0:
-        manifest['version'] = manifest.get('version', 1)
-        manifest['last_updated'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        manifest['total_sermons'] = len(sermons)
-        manifest['sermons'] = sermons
-        r2_put_json(manifest_key, manifest, cache_sec=300)
-    else:
-        print('[INFO] Amgad Samir already up-to-date.', flush=True)
-    return added
+    if last_err:
+        send_telegram(f'⚠️ تعذر سحب صوتية {label} اليوم من السحابة:\n{last_err[:220]}')
+    return 0
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--target', choices=['both', 'walid', 'amgad'], default='both')
-    parser.add_argument('--url', default='', help='Optional single YouTube URL')
-    parser.add_argument('--max-new', type=int, default=1, help='Max new sermons per sheikh per run')
+    parser.add_argument('--mode', choices=['new_only', 'archive'], default='new_only')
+    parser.add_argument('--url', default='')
     args = parser.parse_args()
 
     manual_url = args.url.strip() or None
     if manual_url and args.target == 'both':
         raise SystemExit('When providing --url, set --target to walid or amgad.')
 
-    total_added = 0
+    added = 0
     if args.target in ('both', 'walid'):
-        total_added += sync_walid(manual_url=manual_url, max_new=args.max_new)
+        added += sync_sheikh('walid', mode=args.mode, manual_url=manual_url)
     if args.target in ('both', 'amgad'):
-        total_added += sync_amgad(manual_url=manual_url, max_new=args.max_new)
-
-    print(f'\n=== CLOUD SYNC COMPLETE: {total_added} new M4A track(s) published to Cloudflare R2 ===', flush=True)
+        added += sync_sheikh('amgad', mode=args.mode, manual_url=manual_url)
+    print(f'\n=== CLOUD SYNC COMPLETE: {added} new M4A published ===', flush=True)
 
 
 if __name__ == '__main__':

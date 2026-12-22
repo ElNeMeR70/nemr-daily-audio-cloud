@@ -2,7 +2,7 @@ name: Daily YouTube to M4A Cloud Sync (Walid & Amgad)
 
 on:
   schedule:
-    # Runs automatically every day at 04:00 UTC (06:00 AM Cairo Time) — Zero PC needed!
+    # Runs automatically every day at 04:00 UTC (06:00 AM Cairo Time) — Max 1 NEW video/day!
     - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
@@ -15,14 +15,18 @@ on:
           - both
           - walid
           - amgad
+      mode:
+        description: 'new_only (today new video only + Telegram alert if none) OR archive (pull 1 older video)'
+        required: true
+        default: 'new_only'
+        type: choice
+        options:
+          - new_only
+          - archive
       youtube_url:
-        description: 'Optional: Paste a specific YouTube URL (requires target=walid or amgad)'
+        description: 'Optional: Paste a specific YouTube or TikTok URL (requires target=walid or amgad)'
         required: false
         default: ''
-      max_new:
-        description: 'Max new sermons to fetch per sheikh'
-        required: false
-        default: '1'
 
 jobs:
   sync-audio:
@@ -51,12 +55,14 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
           YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           if [ -n "$YT_COOKIES_B64" ]; then
             echo "$YT_COOKIES_B64" | base64 --decode > /tmp/yt_cookies.txt
             export YT_COOKIES_FILE=/tmp/yt_cookies.txt
           fi
           TARGET="${{ github.event.inputs.target || 'both' }}"
+          MODE="${{ github.event.inputs.mode || 'new_only' }}"
           YT_URL="${{ github.event.inputs.youtube_url || '' }}"
-          MAX_NEW="${{ github.event.inputs.max_new || '1' }}"
-          python3 daily_youtube_to_r2.py --target "$TARGET" --url "$YT_URL" --max-new "$MAX_NEW"
+          python3 daily_youtube_to_r2.py --target "$TARGET" --mode "$MODE" --url "$YT_URL"
