@@ -369,6 +369,28 @@ def main():
         added += sync_sheikh('walid', mode=args.mode, manual_url=manual_url)
     if args.target in ('both', 'amgad'):
         added += sync_sheikh('amgad', mode=args.mode, manual_url=manual_url)
+
+    # Daily Automatic R2 Server Report to Telegram
+    try:
+        w_cat = r2_get_json('walid_ismail/catalog.json') or {}
+        a_cat = r2_get_json('amgad_samir/latest_sermons.json') or {}
+        total_b = 0
+        total_f = 0
+        for page in s3.get_paginator('list_objects_v2').paginate(Bucket=BUCKET):
+            for o in page.get('Contents', []):
+                total_b += o.get('Size', 0)
+                total_f += 1
+        gb = total_b / (1024 ** 3)
+        send_telegram(
+            f'📊 التقرير اليومي التلقائي لسيرفر Cloudflare R2:\n'
+            f'🎙️ وليد إسماعيل: {len(w_cat.get("tracks", []))} صوتية\n'
+            f'🕌 أمجد سمير: {len(a_cat.get("sermons", []))} خطبة\n'
+            f'💾 المساحة المستهلكة: {gb:.2f} GB / 10 GB ({total_f} ملف)\n'
+            f'✨ المضاف اليوم: {added} صوتية جديدة'
+        )
+    except Exception as e:
+        print(f'[WARN] daily report: {e}', flush=True)
+
     print(f'\n=== CLOUD SYNC COMPLETE: {added} new M4A published ===', flush=True)
 
 
