@@ -172,7 +172,13 @@ def download_and_convert_m4a(video_url: str, work_dir: str):
     meta_cmd = ['yt-dlp', '--no-playlist', '--dump-single-json', *cookie_args, video_url]
     mp = subprocess.run(meta_cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore')
     if mp.returncode != 0:
-        raise RuntimeError(f'yt-dlp metadata failed: {mp.stderr[-350:]}')
+        err_txt = mp.stderr[-350:]
+        if '403' in err_txt or 'Sign in to confirm' in err_txt:
+            raise RuntimeError(
+                'حظر يوتيوب IP سيرفر GitHub السحابي (HTTP 403). '
+                'بوت جهازك (@Audio_Publisher1_bot) سيسحبها تلقائياً من خطك المنزلي، أو اضغط /sync في تيليجرام.'
+            )
+        raise RuntimeError(f'yt-dlp metadata failed: {err_txt}')
     meta = json.loads(mp.stdout)
     vid = meta['id']
     extractor = (meta.get('extractor_key') or 'youtube').lower()
